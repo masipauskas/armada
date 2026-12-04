@@ -1,0 +1,114 @@
+name: Benchmark shared Go caches
+
+on:
+  push:
+    branches: [benchmark/integration-5527]
+    paths:
+      - .github/workflows/benchmark-shared-go.yml
+      - .github/workflows/benchmark-shared-go-job.yml
+
+permissions:
+  contents: read
+
+jobs:
+  seed-unit:
+    name: Seed unit caches
+    uses: ./.github/workflows/benchmark-shared-go-job.yml
+    with:
+      suite: unit
+      layout: seed
+
+  combine:
+    name: Combine Go cache seeds
+    needs: seed-unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      INTEGRATION_SEED: integration-5527-v1-47355811625-1-candidate-2
+      UNIT_SEED: shared-go-${{ github.run_id }}-${{ github.run_attempt }}-unit
+      COMMON_SEED: shared-go-${{ github.run_id }}-${{ github.run_attempt }}-common
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Locate Go caches
+        id: paths
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore integration build seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: ${{ env.INTEGRATION_SEED }}-build
+          fail-on-cache-miss: true
+
+      - name: Restore integration module seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: ${{ env.INTEGRATION_SEED }}-modules
+          fail-on-cache-miss: true
+
+      - name: Stage integration caches
+        env:
+          BUILD: ${{ steps.paths.outputs.build }}
+          MODULES: ${{ steps.paths.outputs.modules }}
+        run: |
+          mv "$BUILD" "$RUNNER_TEMP/integration-build"
+          mv "$MODULES" "$RUNNER_TEMP/integration-modules"
+
+      - name: Restore unit build seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: ${{ env.UNIT_SEED }}-build
+          fail-on-cache-miss: true
+
+      - name: Restore unit module seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: ${{ env.UNIT_SEED }}-modules
+          fail-on-cache-miss: true
+
+      - name: Merge both Go cache directories
+        env:
+          BUILD: ${{ steps.paths.outputs.build }}
+          MODULES: ${{ steps.paths.outputs.modules }}
+        run: |
+          chmod -R u+w "$MODULES"
+          rsync -a --ignore-existing "$RUNNER_TEMP/integration-build/" "$BUILD/"
+          rsync -a --ignore-existing --chmod=u+w "$RUNNER_TEMP/integration-modules/" "$MODULES/"
+          du -sk "$BUILD" "$MODULES" "$RUNNER_TEMP/integration-build" "$RUNNER_TEMP/integration-modules"
+
+      - name: Save shared build cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: ${{ env.COMMON_SEED }}-build
+
+      - name: Save shared module cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: ${{ env.COMMON_SEED }}-modules
+
+  measure:
+    name: ${{ matrix.layout }} / ${{ matrix.suite }} / ${{ matrix.replica }}
+    needs: combine
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [split-build, shared-build]
+        suite: [unit, integration]
+        replica: [1, 2, 3]
+    uses: ./.github/workflows/benchmark-shared-go-job.yml
+    with:
+      suite: ${{ matrix.suite }}
+      layout: ${{ matrix.layout }}
+      replica: ${{ matrix.replica }}
