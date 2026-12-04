@@ -52,39 +52,33 @@ jobs:
         uses: ./.github/actions/setup-go-cache
         with:
           cache-prefix: go-unit-tests
+          go-version: '1.27.4'
           cache-build: "false"
 
-      - name: Compute unit Go build cache keys
-        id: unit-cache-key
+      - name: Locate Go module cache
+        id: module-cache-path
         shell: bash
-        env:
-          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
-          GO_SUM_HASH: ${{ hashFiles('go.sum') }}
-        run: |
-          : "${GO_VERSION:?}" "${GO_SUM_HASH:?}"
-          day=$((24 * 60 * 60))
-          period=$((3 * day))
-          now=$(date -u +%s)
-          bucket=$((now / period))
-          prefix="go-unit-tests-refresh-v1-${RUNNER_OS}-${RUNNER_ARCH}-go-${GO_VERSION}-mod-${GO_SUM_HASH}"
-          echo "current=${prefix}-utc3d-${bucket}-cache" >> "$GITHUB_OUTPUT"
-          # Keep a previous bucket eligible for at most five days from its start.
-          if (( now % period < 2 * day )); then
-            echo "previous=${prefix}-utc3d-$((bucket - 1))-cache" >> "$GITHUB_OUTPUT"
-          fi
+        run: echo "path=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore unit Go build cache
-        id: unit-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Restore benchmark Go module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.module-cache-path.outputs.path }}
+          key: shared-go-47371155553-1-common-modules
+          fail-on-cache-miss: true
+
+      - name: Restore benchmark Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.setup-go.outputs.build-cache-path }}
-          key: ${{ steps.unit-cache-key.outputs.current }}
-          # Seed each bucket on master with fresh build entries.
-          restore-keys: ${{ github.event_name == 'pull_request' && steps.unit-cache-key.outputs.previous || '' }}
+          key: shared-go-47371155553-1-unit-build
+          fail-on-cache-miss: true
 
       - name: Unit Tests
         id: unit_test
-        run: go run github.com/magefile/mage@v1.17.2 -v tests
+        run: |
+          go clean -testcache
+          go run github.com/magefile/mage@v1.17.2 -v tests
 
       - name: Upload Test Reports Artifacts
         if: always()
@@ -93,18 +87,6 @@ jobs:
           name: go-unit-test-reports
           path: test-reports/
           if-no-files-found: error
-
-      - name: Save unit Go build cache
-        if: >-
-          success() && github.repository == 'armadaproject/armada' &&
-          github.ref == 'refs/heads/master' &&
-          (github.event_name == 'push' || github.event_name == 'schedule') &&
-          steps.unit-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ${{ steps.setup-go.outputs.build-cache-path }}
-          key: ${{ steps.unit-cache-key.outputs.current }}
 
   executor-service-race-tests:
     name: Executor Service Race Tests
@@ -232,82 +214,45 @@ jobs:
         with:
           # Required by the action but unused here: the build cache is handled below.
           cache-prefix: go-integration-tests
+          go-version: '1.27.4'
           cache-tools: true
           cache-build: "false"
+
+      - name: Install GoReleaser for the fork
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          distribution: goreleaser
+          version: v2.8.1
+          install-only: true
+
+      - name: Install Kind for the fork
+        shell: bash
+        run: |
+          GOCACHE="$RUNNER_TEMP/tool-build" GOMODCACHE="$RUNNER_TEMP/tool-modules" GOBIN="$RUNNER_TEMP/tools" \
+            go install sigs.k8s.io/kind@v0.32.0
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
 
       - name: Locate Go module cache
         id: module-cache-path
         shell: bash
         run: echo "path=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore integration Go module cache
-        id: module-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Restore benchmark Go module cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.module-cache-path.outputs.path }}
-          key: go-integration-modules-v1-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+          key: shared-go-47371155553-1-common-modules
+          fail-on-cache-miss: true
 
-      - name: Compute Go build cache keys
-        id: build-cache-key
-        shell: bash
-        env:
-          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
-          GO_SUM_HASH: ${{ hashFiles('go.sum') }}
-          RUNNER_IMAGE: ubuntu-24.04
-        run: |
-          : "${GO_VERSION:?}" "${GO_SUM_HASH:?}"
-          day=$((24 * 60 * 60))
-          period=$((3 * day))
-          now=$(date -u +%s)
-          bucket=$((now / period))
-          suffix="${RUNNER_OS}-${RUNNER_ARCH}-go-${GO_VERSION}-mod-${GO_SUM_HASH}"
-          prefix="go-integration-tests-refresh-v2-${RUNNER_IMAGE}-${suffix}"
-          legacy_prefix="go-integration-tests-refresh-v1-${suffix}"
-          echo "current=${prefix}-utc3d-${bucket}-cache" >> "$GITHUB_OUTPUT"
-          echo "legacy=${legacy_prefix}-utc3d-${bucket}-cache" >> "$GITHUB_OUTPUT"
-          # Keep a previous bucket eligible for at most five days from its start.
-          if (( now % period < 2 * day )); then
-            echo "previous=${prefix}-utc3d-$((bucket - 1))-cache" >> "$GITHUB_OUTPUT"
-            echo "legacy-previous=${legacy_prefix}-utc3d-$((bucket - 1))-cache" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Restore integration Go build cache
-        id: build-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+      - name: Restore benchmark Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.setup-go.outputs.build-cache-path }}
-          key: ${{ steps.build-cache-key.outputs.current }}
-          # Master seeds the new cache from scratch to refresh build entry timestamps.
-          restore-keys: |
-            ${{ github.event_name == 'pull_request' && steps.build-cache-key.outputs.previous || '' }}
-            ${{ github.event_name == 'pull_request' && steps.build-cache-key.outputs.legacy || '' }}
-            ${{ github.event_name == 'pull_request' && steps.build-cache-key.outputs.legacy-previous || '' }}
+          key: integration-5527-v1-47355811625-1-candidate-2-build
+          fail-on-cache-miss: true
 
       - name: Setup Integration Tests
         run: go run github.com/magefile/mage@v1.17.2 -v dev:integration
-
-      - name: Save integration Go module cache
-        if: >-
-          success() && github.repository == 'armadaproject/armada' &&
-          github.ref == 'refs/heads/master' &&
-          (github.event_name == 'push' || github.event_name == 'schedule') &&
-          steps.module-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ${{ steps.module-cache-path.outputs.path }}
-          key: ${{ steps.module-cache.outputs.cache-primary-key }}
-
-      - name: Save integration Go build cache
-        if: >-
-          success() && github.repository == 'armadaproject/armada' &&
-          github.ref == 'refs/heads/master' &&
-          (github.event_name == 'push' || github.event_name == 'schedule') &&
-          steps.build-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        with:
-          path: ${{ steps.setup-go.outputs.build-cache-path }}
-          key: ${{ steps.build-cache-key.outputs.current }}
 
       - name: Run Integration Tests
         run: go run github.com/magefile/mage@v1.17.2 -v dev:integrationTests
