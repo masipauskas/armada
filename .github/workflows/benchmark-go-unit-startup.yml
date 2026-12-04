@@ -1,0 +1,239 @@
+name: Benchmark Go unit startup
+
+on:
+  push:
+    branches: [benchmark/integration-5527]
+    paths: [.github/workflows/benchmark-go-unit-startup.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: ${{ matrix.cache }} / ${{ matrix.variant }} / ${{ matrix.replica }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [warm]
+        variant: [baseline, candidate]
+        replica: [1, 2, 3]
+        include:
+          - cache: cold
+            variant: baseline
+            replica: 1
+          - cache: cold
+            variant: candidate
+            replica: 1
+
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.variant == 'baseline' && 'bd9fdae4f3b8c0b0a650494293bac4b586f0b27b' || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Locate Go caches
+        id: paths
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        if: matrix.cache == 'warm'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: shared-go-47371155553-1-common-modules
+          fail-on-cache-miss: true
+
+      - name: Restore Go build cache
+        if: matrix.cache == 'warm'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: shared-go-47371155553-1-common-build
+          fail-on-cache-miss: true
+
+      - name: Unit Tests
+        run: |
+          go clean -testcache
+          go run github.com/magefile/mage@v1.17.2 -v tests
+
+      - name: Upload suite results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: go-unit-${{ matrix.cache }}-${{ matrix.variant }}-${{ matrix.replica }}
+          path: test-reports/
+          if-no-files-found: warn
+
+  go-mod-up-to-date:
+    name: Prepare unique publisher test key
+    runs-on: ubuntu-24.04
+    outputs:
+      publish-cache: 'true'
+      go-version: '1.27.4'
+      build-key: benchmark-unit-publisher-v1-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - run: echo "Using a benchmark-only cache key"
+
+  go-unit-tests:
+    name: Archive unit publisher fixture
+    runs-on: ubuntu-24.04
+    needs: go-mod-up-to-date
+    outputs:
+      build-seed: ${{ steps.upload-build-seed.outputs.artifact-id }}
+    steps:
+      - name: Write fixture in the cache directory
+        id: setup-go
+        run: |
+          cache="$RUNNER_TEMP/unit-cache"
+          mkdir -p "$cache/fixture"
+          printf '%s\n' unit > "$cache/fixture/unit"
+          printf '%s\n' unit > "$cache/fixture/overlap"
+          echo "build-cache-path=$cache" >> "$GITHUB_OUTPUT"
+
+      - name: Simulate a master build cache miss
+        id: build-cache
+        run: echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Archive the unit Go build cache for the shared seed
+        id: archive-build-seed
+        if: needs.go-mod-up-to-date.outputs.publish-cache == 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          BUILD_CACHE: ${{ steps.setup-go.outputs.build-cache-path }}
+        run: tar --zstd -cf "$RUNNER_TEMP/unit-go-build.tar.zst" -C "$BUILD_CACHE" .
+
+      - name: Upload unit Go build seed
+        id: upload-build-seed
+        if: steps.archive-build-seed.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-go-build-seed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unit-go-build.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  go-integration-tests:
+    name: Archive integration publisher fixture
+    runs-on: ubuntu-24.04
+    needs: go-mod-up-to-date
+    outputs:
+      build-seed: ${{ steps.upload-build-seed.outputs.artifact-id }}
+    steps:
+      - name: Write fixture in the cache directory
+        id: setup-go
+        run: |
+          cache="$RUNNER_TEMP/integration-cache"
+          mkdir -p "$cache/fixture"
+          printf '%s\n' integration > "$cache/fixture/integration"
+          printf '%s\n' integration > "$cache/fixture/overlap"
+          echo "build-cache-path=$cache" >> "$GITHUB_OUTPUT"
+
+      - name: Simulate a master build cache miss
+        id: build-cache
+        run: echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Archive the integration Go build cache for the shared seed
+        id: archive-build-seed
+        if: needs.go-mod-up-to-date.outputs.publish-cache == 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          BUILD_CACHE: ${{ steps.setup-go.outputs.build-cache-path }}
+        run: tar --zstd -cf "$RUNNER_TEMP/integration-go-build.tar.zst" -C "$BUILD_CACHE" .
+
+      - name: Upload integration Go build seed
+        id: upload-build-seed
+        if: steps.archive-build-seed.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-go-build-seed-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/integration-go-build.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  save-go-test-build-cache:
+    name: Publish shared Go test build cache
+    needs:
+      - go-mod-up-to-date
+      - go-unit-tests
+      - go-integration-tests
+    if: >-
+      !cancelled() && needs.go-mod-up-to-date.outputs.publish-cache == 'true' &&
+      needs.go-unit-tests.outputs.build-seed != '' &&
+      needs.go-integration-tests.outputs.build-seed != ''
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version: ${{ needs.go-mod-up-to-date.outputs.go-version }}
+          cache: false
+
+      - name: Download both Go build seeds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.go-unit-tests.outputs.build-seed }},${{ needs.go-integration-tests.outputs.build-seed }}
+          path: ${{ runner.temp }}/go-build-seeds
+          merge-multiple: true
+
+      - name: Combine Go build caches
+        id: build-cache
+        shell: bash
+        run: |
+          build_cache=$(go env GOCACHE)
+          mkdir -p "$build_cache"
+          tar --zstd -xf "$RUNNER_TEMP/go-build-seeds/unit-go-build.tar.zst" -C "$build_cache"
+          # Matching entries are content-addressed. Keep the unit copy of overlapping files.
+          tar --zstd --skip-old-files -xf "$RUNNER_TEMP/go-build-seeds/integration-go-build.tar.zst" -C "$build_cache"
+          echo "path=$build_cache" >> "$GITHUB_OUTPUT"
+
+      - name: Save shared Go build cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
+        with:
+          path: ${{ steps.build-cache.outputs.path }}
+          key: ${{ needs.go-mod-up-to-date.outputs.build-key }}
+
+  validate-publisher:
+    name: Restore and verify combined cache
+    runs-on: ubuntu-24.04
+    needs: [go-mod-up-to-date, save-go-test-build-cache]
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: ${{ needs.go-mod-up-to-date.outputs.go-version }}
+          cache: false
+
+      - name: Locate Go build cache
+        id: cache
+        run: echo "path=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the published cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.cache.outputs.path }}
+          key: ${{ needs.go-mod-up-to-date.outputs.build-key }}
+          fail-on-cache-miss: true
+
+      - name: Verify both seed archives were combined
+        env:
+          BUILD_CACHE: ${{ steps.cache.outputs.path }}
+        run: |
+          test "$(cat "$BUILD_CACHE/fixture/unit")" = unit
+          test "$(cat "$BUILD_CACHE/fixture/integration")" = integration
+          test "$(cat "$BUILD_CACHE/fixture/overlap")" = unit
