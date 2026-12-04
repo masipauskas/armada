@@ -1,0 +1,140 @@
+name: Measure one integration run
+
+on:
+  workflow_call:
+    inputs:
+      variant:
+        required: true
+        type: string
+      replica:
+        required: true
+        type: number
+      phase:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      ARMADA_EXECUTOR_INGRESS_URL: "http://localhost"
+      ARMADA_EXECUTOR_INGRESS_PORT: 5001
+      DOCKER_BUILDX_BUILDER: builder
+      CACHE_KEY: integration-5527-v1-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.variant }}-${{ inputs.replica }}
+
+    steps:
+      - name: Checkout pinned revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.variant == 'baseline' && 'aaac43a37338c314db3604e9942821eeeda64124' || '2c6d0a2b45fee63b5ef9626852b3d99fba2675e0' }}
+          persist-credentials: false
+
+      - name: Setup Docker
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":false}}'
+
+      - name: Setup Docker Buildx
+        run: |
+          docker buildx create --name "$DOCKER_BUILDX_BUILDER" --driver docker-container --use
+          docker buildx install
+
+      - name: Setup Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de
+        with:
+          distribution: goreleaser
+          version: v2.8.1
+          install-only: true
+
+      - name: Install Kind and record environment
+        run: |
+          GOCACHE="$RUNNER_TEMP/tool-build" GOMODCACHE="$RUNNER_TEMP/tool-modules" GOBIN="$RUNNER_TEMP/tools" \
+            go install sigs.k8s.io/kind@v0.32.0
+          "$RUNNER_TEMP/tools/kind" version
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          git rev-parse HEAD
+          go version
+          docker compose version
+          df -h /
+
+      - name: Locate Go caches
+        id: paths
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        if: inputs.variant == 'candidate'
+        id: modules
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: ${{ env.CACHE_KEY }}-modules
+
+      - name: Restore Go build cache
+        id: build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: ${{ env.CACHE_KEY }}-build
+
+      - name: Verify cache condition
+        env:
+          PHASE: ${{ inputs.phase }}
+          VARIANT: ${{ inputs.variant }}
+          BUILD_HIT: ${{ steps.build.outputs.cache-hit }}
+          MODULE_HIT: ${{ steps.modules.outputs.cache-hit }}
+        run: |
+          if [ "$PHASE" = warm ]; then
+            test "$BUILD_HIT" = true
+            if [ "$VARIANT" = candidate ]; then
+              test "$MODULE_HIT" = true
+            fi
+          else
+            test "$BUILD_HIT" != true
+            test "$MODULE_HIT" != true
+          fi
+
+      - name: Setup Integration Tests
+        env:
+          TARGET: ${{ inputs.variant == 'baseline' && 'dev:full' || 'dev:integration' }}
+        run: go run github.com/magefile/mage@v1.17.2 -v "$TARGET"
+
+      - name: Seed Go module cache
+        if: inputs.phase == 'cold' && inputs.variant == 'candidate'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.modules }}
+          key: ${{ env.CACHE_KEY }}-modules
+
+      - name: Seed Go build cache
+        if: inputs.phase == 'cold'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ steps.paths.outputs.build }}
+          key: ${{ env.CACHE_KEY }}-build
+
+      - name: Run Integration Tests
+        env:
+          TARGET: ${{ inputs.variant == 'baseline' && 'testsuite' || 'dev:integrationTests' }}
+        run: go run github.com/magefile/mage@v1.17.2 -v "$TARGET"
+
+      - name: Upload suite reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-${{ inputs.variant }}-${{ inputs.phase }}-${{ inputs.replica }}
+          path: junit*.xml
+          if-no-files-found: warn

@@ -1,0 +1,40 @@
+name: Benchmark integration startup
+
+on:
+  push:
+    branches: [benchmark/integration-5527]
+    paths:
+      - .github/workflows/benchmark-integration-5527.yml
+      - .github/workflows/benchmark-integration-job.yml
+
+permissions:
+  contents: read
+
+jobs:
+  cold:
+    name: Cold / ${{ matrix.variant }} / ${{ matrix.replica }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, candidate]
+        replica: [1, 2, 3]
+    uses: ./.github/workflows/benchmark-integration-job.yml
+    with:
+      variant: ${{ matrix.variant }}
+      replica: ${{ matrix.replica }}
+      phase: cold
+
+  warm:
+    name: Warm / ${{ matrix.variant }} / ${{ matrix.replica }}
+    needs: cold
+    if: always() && !cancelled()
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, candidate]
+        replica: [1, 2, 3]
+    uses: ./.github/workflows/benchmark-integration-job.yml
+    with:
+      variant: ${{ matrix.variant }}
+      replica: ${{ matrix.replica }}
+      phase: warm
