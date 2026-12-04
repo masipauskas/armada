@@ -109,8 +109,8 @@ jobs:
 
       - name: Setup Integration Tests
         env:
-          TARGET: ${{ inputs.variant == 'baseline' && 'dev:full' || 'dev:integration' }}
-        run: go run github.com/magefile/mage@v1.17.2 -v "$TARGET"
+          MAGE_TARGET: ${{ inputs.variant == 'baseline' && 'dev:full' || 'dev:integration' }}
+        run: go run github.com/magefile/mage@v1.17.2 -v "$MAGE_TARGET"
 
       - name: Seed Go module cache
         if: inputs.phase == 'cold' && inputs.variant == 'candidate'
@@ -128,8 +128,8 @@ jobs:
 
       - name: Run Integration Tests
         env:
-          TARGET: ${{ inputs.variant == 'baseline' && 'testsuite' || 'dev:integrationTests' }}
-        run: go run github.com/magefile/mage@v1.17.2 -v "$TARGET"
+          MAGE_TARGET: ${{ inputs.variant == 'baseline' && 'testsuite' || 'dev:integrationTests' }}
+        run: go run github.com/magefile/mage@v1.17.2 -v "$MAGE_TARGET"
 
       - name: Upload suite reports
         if: always()
